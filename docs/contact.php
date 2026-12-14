@@ -12,6 +12,8 @@ header('Access-Control-Allow-Headers: Content-Type');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
+    header('X-Vindem-Contact-Protocol: relay-v1');
+    header('Cache-Control: no-store');
     http_response_code(204);
     exit;
 }
@@ -105,7 +107,17 @@ function enforce_rate_limit(?string $nonce): void
         response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
 
-    $handle = @fopen($directory . '/budget.json', 'c+');
+    $dirMode = @fileperms($directory);
+    if (is_link($directory) || !is_int($dirMode) || ($dirMode & 0077) !== 0) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
+    }
+    $path = $directory . '/budget.json';
+    if (is_link($path) || (file_exists($path) && !is_file($path))) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
+    }
+    $oldUmask = umask(0077);
+    $handle = @fopen($path, 'c+');
+    umask($oldUmask);
     if (!$handle || !flock($handle, LOCK_EX)) {
         response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
