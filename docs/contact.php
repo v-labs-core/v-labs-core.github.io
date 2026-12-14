@@ -1,12 +1,13 @@
 <?php
 declare(strict_types=1);
 
-$allowedOrigins = ['https://vindem.tech', 'https://www.vindem.tech', 'http://693filler.com', 'http://www.693filler.com'];
+$allowedOrigins = ['https://vindem.tech', 'https://www.vindem.tech', 'http://693filler.com', 'http://www.693filler.com', 'https://693filler.com', 'https://www.693filler.com'];
 $origin = $_SERVER['HTTP_ORIGIN'] ?? 'https://vindem.tech';
 $responseOrigin = in_array($origin, $allowedOrigins, true) ? $origin : 'https://vindem.tech';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Access-Control-Allow-Origin: ' . $responseOrigin);
+header('Vary: Origin');
 header('Access-Control-Allow-Headers: Content-Type');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 
@@ -52,69 +53,56 @@ function request_origin(): string
     return $source;
 }
 
-function client_ip(): string
+function response_error(int $status, string $message): void
 {
-    $candidates = [
-        $_SERVER['HTTP_CF_CONNECTING_IP'] ?? '',
-        $_SERVER['HTTP_TRUE_CLIENT_IP'] ?? '',
-        explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'] ?? '')[0] ?? '',
-        $_SERVER['REMOTE_ADDR'] ?? '',
-    ];
-
-    foreach ($candidates as $candidate) {
-        $ip = trim($candidate);
-
-        if (filter_var($ip, FILTER_VALIDATE_IP)) {
-            return $ip;
-        }
-    }
-
-    return 'unknown';
+    http_response_code($status);
+    echo json_encode(['success' => false, 'message' => $message]);
+    exit;
 }
 
-function enforce_rate_limit(string $ip): void
+function enforce_rate_limit(): void
 {
-    $limit = 5;
-    $windowSeconds = 3600;
-    $directory = sys_get_temp_dir() . '/vindem-contact-rate';
+    // Use the server's peer address, not caller-supplied forwarding headers.
+    // A proxy may normalize REMOTE_ADDR at the web server, if configured.
+    $ip = $_SERVER['REMOTE_ADDR'] ?? '';
+    $packed = filter_var($ip, FILTER_VALIDATE_IP) ? inet_pton($ip) : false;
+    if (is_string($packed) && strlen($packed) === 16) {
+        $packed = substr($packed, 0, 8); // Group IPv6 privacy addresses by /64.
+    }
+    $key = hash('sha256', $packed === false ? 'unknown' : $packed);
+    $directory = sys_get_temp_dir() . '/vindem-contact-' . hash('sha256', __DIR__);
 
-    if (!is_dir($directory) && !mkdir($directory, 0700, true)) {
-        return;
+    if (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory)) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
 
-    $file = $directory . '/' . hash('sha256', $ip) . '.json';
-    $now = time();
-    $timestamps = [];
-    $handle = fopen($file, 'c+');
-
-    if (!$handle) {
-        return;
+    $handle = @fopen($directory . '/budget.json', 'c+');
+    if (!$handle || !flock($handle, LOCK_EX)) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
 
-    flock($handle, LOCK_EX);
-    $contents = stream_get_contents($handle);
-    $decoded = $contents !== '' ? json_decode($contents, true) : [];
-
-    if (is_array($decoded)) {
-        $timestamps = array_filter($decoded, static function ($timestamp) use ($now, $windowSeconds): bool {
-            return is_int($timestamp) && $timestamp > ($now - $windowSeconds);
-        });
+    $cutoff = time() - 3600;
+    $raw = stream_get_contents($handle, 16385);
+    $decoded = $raw === '' ? [] : (is_string($raw) ? json_decode($raw, true) : null);
+    if (!is_array($decoded) || !is_string($raw) || strlen($raw) > 16384) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
+    }
+    $entries = array_values(array_filter($decoded, static function ($entry) use ($cutoff): bool {
+        return is_array($entry) && isset($entry[0], $entry[1])
+            && is_int($entry[0]) && $entry[0] > $cutoff && is_string($entry[1]);
+    }));
+    $peerCount = count(array_filter($entries, static fn(array $entry): bool => $entry[1] === $key));
+    if ($peerCount >= 8 || count($entries) >= 60) {
+        header('Retry-After: 3600');
+        response_error(429, 'Too many requests. Please try again later.');
     }
 
-    if (count($timestamps) >= $limit) {
-        flock($handle, LOCK_UN);
-        fclose($handle);
-        http_response_code(429);
-        echo json_encode(['success' => false, 'message' => 'Too many requests. Please try again later.']);
-        exit;
+    $entries[] = [time(), $key];
+    $data = json_encode($entries);
+    if (!is_string($data) || !rewind($handle) || !ftruncate($handle, 0)
+        || fwrite($handle, $data) !== strlen($data) || !fflush($handle)) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
-
-    $timestamps[] = $now;
-    ftruncate($handle, 0);
-    rewind($handle);
-    fwrite($handle, json_encode(array_values($timestamps)));
-    fflush($handle);
-    flock($handle, LOCK_UN);
     fclose($handle);
 }
 
@@ -124,9 +112,10 @@ if (!in_array(request_origin(), $allowedOrigins, true)) {
     exit;
 }
 
-enforce_rate_limit(client_ip());
-
-$rawInput = file_get_contents('php://input') ?: '';
+$rawInput = file_get_contents('php://input', false, null, 0, 16385);
+if ($rawInput === false || strlen($rawInput) > 16384) {
+    response_error(413, 'Request body is too large.');
+}
 $input = json_decode($rawInput, true);
 
 if (!is_array($input)) {
@@ -137,7 +126,7 @@ if (!is_array($input)) {
 
 function clean_input($value): string
 {
-    return trim((string) ($value ?? ''));
+    return is_string($value) ? trim($value) : '';
 }
 
 if (clean_input($input['botcheck'] ?? '') !== '') {
@@ -162,6 +151,13 @@ if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
     echo json_encode(['success' => false, 'message' => 'Please enter a valid email address.']);
     exit;
 }
+
+if (strlen($name) > 200 || strlen($company) > 200 || strlen($interest) > 200
+    || strlen($email) > 254 || strlen($message) > 8000) {
+    response_error(400, 'One or more fields exceed the allowed length.');
+}
+
+enforce_rate_limit();
 
 $to = 'info@vindem.tech';
 $subject = 'New inquiry from vindem.tech';
