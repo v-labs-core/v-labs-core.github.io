@@ -12,7 +12,7 @@ header('Access-Control-Allow-Headers: Content-Type');
 header('Access-Control-Allow-Methods: POST, OPTIONS');
 
 if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
-    header('X-Vindem-Contact-Protocol: relay-v1');
+    header('X-Vindem-Contact-Protocol: relay-v2');
     header('Cache-Control: no-store');
     http_response_code(204);
     exit;
@@ -68,24 +68,34 @@ function relay_nonce(string $body, string $origin): ?string
     if ($claim === '') {
         return null; // Preserve the existing path until both servers are configured.
     }
-    $secret = getenv('VINDEM_CONTACT_RELAY_SECRET');
+    if ($origin !== 'https://693filler.com'
+        || !preg_match('/\A([0-9]{10})\.([0-9a-f]{32})\.([A-Za-z0-9_-]{342,683})\z/D', $claim, $parts)
+        || abs(time() - (int)$parts[1]) > 300) {
+        response_error(403, 'Request source is not allowed.');
+    }
+
+    $pem = getenv('VINDEM_CONTACT_RELAY_PUBLIC_KEY');
     $docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? '');
-    if ((!is_string($secret) || $secret === '') && is_string($docRoot)
+    if ((!is_string($pem) || trim($pem) === '') && is_string($docRoot)
         && str_starts_with(realpath(__DIR__) . '/', $docRoot . '/')) {
-        $path = dirname($docRoot) . '/.vindem-contact-relay-key';
+        $path = dirname($docRoot) . '/.vindem-contact-relay-public.pem';
         $mode = @fileperms($path);
-        if (!is_link($path) && is_file($path) && is_int($mode) && ($mode & 0077) === 0) {
-            $secret = @file_get_contents($path, false, null, 0, 256);
+        if (!is_link($path) && is_file($path) && is_int($mode) && ($mode & 0022) === 0) {
+            $pem = @file_get_contents($path, false, null, 0, 4097);
         }
     }
-    $secret = is_string($secret) ? trim($secret) : '';
-    if (!preg_match('/\A[0-9a-f]{64,128}\z/D', $secret)) {
+    $pem = is_string($pem) ? trim(str_replace('\n', "\n", $pem)) : '';
+    $key = extension_loaded('openssl') && strlen($pem) <= 4096 && str_starts_with($pem, '-----BEGIN PUBLIC KEY-----')
+        ? @openssl_pkey_get_public($pem) : false;
+    $details = $key !== false ? openssl_pkey_get_details($key) : false;
+    if (!is_array($details) || $details['type'] !== OPENSSL_KEYTYPE_RSA || $details['bits'] < 2048 || $details['bits'] > 4096) {
         response_error(503, 'Contact form temporarily unavailable. Please try again later.');
     }
-    if ($origin !== 'https://693filler.com'
-        || !preg_match('/\A([0-9]{10})\.([0-9a-f]{32})\.([0-9a-f]{64})\z/D', $claim, $parts)
-        || abs(time() - (int)$parts[1]) > 300
-        || !hash_equals(hash_hmac('sha256', $parts[1] . '.' . $parts[2] . '.' . $body, $secret), $parts[3])) {
+
+    $signature = base64_decode(strtr($parts[3], '-_', '+/'), true);
+    if (!is_string($signature) || strlen($signature) !== intdiv($details['bits'] + 7, 8)
+        || rtrim(strtr(base64_encode($signature), '+/', '-_'), '=') !== $parts[3]
+        || openssl_verify($parts[1] . '.' . $parts[2] . '.' . $body, $signature, $key, OPENSSL_ALGO_SHA256) !== 1) {
         response_error(403, 'Request source is not allowed.');
     }
     return $parts[2];

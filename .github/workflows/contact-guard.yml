@@ -17,13 +17,15 @@ jobs:
         run: |
           set -euo pipefail
           php -l docs/contact.php
-          export VINDEM_CONTACT_RELAY_SECRET="$(node -e "process.stdout.write('a'.repeat(64))")"
           export TMPDIR="$(mktemp -d)"
           mkdir -p "$TMPDIR/site/public_html"
           cp docs/contact.php "$TMPDIR/site/public_html/"
-          export RELAY_KEY_FILE="$TMPDIR/site/.vindem-contact-relay-key"
-          (umask 077; printf '%s\n' "$VINDEM_CONTACT_RELAY_SECRET" >"$RELAY_KEY_FILE")
-          env -u VINDEM_CONTACT_RELAY_SECRET php -d sendmail_path=/bin/true -S 127.0.0.1:18936 -t "$TMPDIR/site/public_html" >"$TMPDIR/php.log" 2>&1 &
+          export RELAY_KEY_FILE="$TMPDIR/site/.vindem-contact-relay-public.pem"
+          export RELAY_TEST_PRIVATE="$TMPDIR/fixture-private.pem"
+          (umask 077; openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$RELAY_TEST_PRIVATE" 2>/dev/null)
+          openssl pkey -in "$RELAY_TEST_PRIVATE" -pubout -out "$RELAY_KEY_FILE"
+          chmod 0644 "$RELAY_KEY_FILE"
+          env -u VINDEM_CONTACT_RELAY_PUBLIC_KEY php -d sendmail_path=/bin/true -S 127.0.0.1:18936 -t "$TMPDIR/site/public_html" >"$TMPDIR/php.log" 2>&1 &
           pid=$!
           trap 'kill "$pid" 2>/dev/null || true; rm -rf "$TMPDIR"' EXIT
           for attempt in {1..30}; do
@@ -33,8 +35,8 @@ jobs:
           done
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
-          import {createHmac,randomBytes} from 'node:crypto';
-          import {chmodSync,readdirSync,statSync,writeFileSync} from 'node:fs';
+          import {sign,randomBytes} from 'node:crypto';
+          import {chmodSync,readFileSync,readdirSync,statSync,writeFileSync} from 'node:fs';
           import {join} from 'node:path';
           const url = 'http://127.0.0.1:18936/contact.php';
           const send = async (body, origin = 'https://vindem.tech') => fetch(url, {
@@ -42,11 +44,11 @@ jobs:
             headers: { Origin: origin, 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
           });
-          const valid = {name:'Fixture', email:'person@example.test', interest:'Software', message:'Test only'};
+          const valid = {name:'Fixture', email:'person@example.test', interest:'Software', message:'Test only — 世界'};
           assert.equal((await fetch(url)).status, 405);
           const preflight = await fetch(url, {method:'OPTIONS',headers:{Origin:'https://693filler.com'}});
           assert.equal(preflight.status, 204);
-          assert.equal(preflight.headers.get('X-Vindem-Contact-Protocol'), 'relay-v1');
+          assert.equal(preflight.headers.get('X-Vindem-Contact-Protocol'), 'relay-v2');
           assert.equal(preflight.headers.get('Cache-Control'), 'no-store');
           assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), 'https://693filler.com');
           assert.equal((await send(valid, 'https://example.test')).status, 403);
@@ -65,12 +67,12 @@ jobs:
           const signed = () => {
             const body = JSON.stringify(valid);
             const prefix = `${Math.floor(Date.now()/1000)}.${randomBytes(16).toString('hex')}`;
-            const sig = createHmac('sha256', process.env.VINDEM_CONTACT_RELAY_SECRET).update(`${prefix}.${body}`).digest('hex');
+            const sig = sign('RSA-SHA256', Buffer.from(`${prefix}.${body}`, 'utf8'), readFileSync(process.env.RELAY_TEST_PRIVATE)).toString('base64url');
             return {method:'POST', headers:{'Content-Type':'application/json', Origin:'https://693filler.com', 'X-Vindem-Relay':`${prefix}.${sig}`}, body};
           };
-          chmodSync(process.env.RELAY_KEY_FILE, 0o644);
+          chmodSync(process.env.RELAY_KEY_FILE, 0o666);
           assert.equal((await fetch(url, signed())).status, 503);
-          chmodSync(process.env.RELAY_KEY_FILE, 0o600);
+          chmodSync(process.env.RELAY_KEY_FILE, 0o644);
           const once = signed();
           assert.equal((await fetch(url, once)).status, 200);
           assert.equal((await fetch(url, once)).status, 409);
