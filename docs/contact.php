@@ -60,7 +60,36 @@ function response_error(int $status, string $message): void
     exit;
 }
 
-function enforce_rate_limit(): void
+function relay_nonce(string $body, string $origin): ?string
+{
+    $claim = $_SERVER['HTTP_X_VINDEM_RELAY'] ?? '';
+    if ($claim === '') {
+        return null; // Preserve the existing path until both servers are configured.
+    }
+    $secret = getenv('VINDEM_CONTACT_RELAY_SECRET');
+    $docRoot = realpath($_SERVER['DOCUMENT_ROOT'] ?? '');
+    if ((!is_string($secret) || $secret === '') && is_string($docRoot)
+        && str_starts_with(realpath(__DIR__) . '/', $docRoot . '/')) {
+        $path = dirname($docRoot) . '/.vindem-contact-relay-key';
+        $mode = @fileperms($path);
+        if (!is_link($path) && is_file($path) && is_int($mode) && ($mode & 0077) === 0) {
+            $secret = @file_get_contents($path, false, null, 0, 256);
+        }
+    }
+    $secret = is_string($secret) ? trim($secret) : '';
+    if (!preg_match('/\A[0-9a-f]{64,128}\z/D', $secret)) {
+        response_error(503, 'Contact form temporarily unavailable. Please try again later.');
+    }
+    if ($origin !== 'https://693filler.com'
+        || !preg_match('/\A([0-9]{10})\.([0-9a-f]{32})\.([0-9a-f]{64})\z/D', $claim, $parts)
+        || abs(time() - (int)$parts[1]) > 300
+        || !hash_equals(hash_hmac('sha256', $parts[1] . '.' . $parts[2] . '.' . $body, $secret), $parts[3])) {
+        response_error(403, 'Request source is not allowed.');
+    }
+    return $parts[2];
+}
+
+function enforce_rate_limit(?string $nonce): void
 {
     // Use the server's peer address, not caller-supplied forwarding headers.
     // A proxy may normalize REMOTE_ADDR at the web server, if configured.
@@ -69,7 +98,7 @@ function enforce_rate_limit(): void
     if (is_string($packed) && strlen($packed) === 16) {
         $packed = substr($packed, 0, 8); // Group IPv6 privacy addresses by /64.
     }
-    $key = hash('sha256', $packed === false ? 'unknown' : $packed);
+    $key = $nonce === null ? hash('sha256', $packed === false ? 'unknown' : $packed) : 'verified-693filler';
     $directory = sys_get_temp_dir() . '/vindem-contact-' . hash('sha256', __DIR__);
 
     if (!is_dir($directory) && !@mkdir($directory, 0700) && !is_dir($directory)) {
@@ -92,12 +121,15 @@ function enforce_rate_limit(): void
             && is_int($entry[0]) && $entry[0] > $cutoff && is_string($entry[1]);
     }));
     $peerCount = count(array_filter($entries, static fn(array $entry): bool => $entry[1] === $key));
-    if ($peerCount >= 8 || count($entries) >= 60) {
+    if ($nonce !== null && in_array($nonce, array_column($entries, 2), true)) {
+        response_error(409, 'Request already handled.');
+    }
+    if ($peerCount >= ($nonce === null ? 8 : 30) || count($entries) >= 60) {
         header('Retry-After: 3600');
         response_error(429, 'Too many requests. Please try again later.');
     }
 
-    $entries[] = [time(), $key];
+    $entries[] = [time(), $key, $nonce];
     $data = json_encode($entries);
     if (!is_string($data) || !rewind($handle) || !ftruncate($handle, 0)
         || fwrite($handle, $data) !== strlen($data) || !fflush($handle)) {
@@ -106,7 +138,8 @@ function enforce_rate_limit(): void
     fclose($handle);
 }
 
-if (!in_array(request_origin(), $allowedOrigins, true)) {
+$requestOrigin = request_origin();
+if (!in_array($requestOrigin, $allowedOrigins, true)) {
     http_response_code(403);
     echo json_encode(['success' => false, 'message' => 'Request source is not allowed.']);
     exit;
@@ -116,6 +149,7 @@ $rawInput = file_get_contents('php://input', false, null, 0, 16385);
 if ($rawInput === false || strlen($rawInput) > 16384) {
     response_error(413, 'Request body is too large.');
 }
+$relayNonce = relay_nonce($rawInput, $requestOrigin);
 $input = json_decode($rawInput, true);
 
 if (!is_array($input)) {
@@ -157,7 +191,7 @@ if (strlen($name) > 200 || strlen($company) > 200 || strlen($interest) > 200
     response_error(400, 'One or more fields exceed the allowed length.');
 }
 
-enforce_rate_limit();
+enforce_rate_limit($relayNonce);
 
 $to = 'info@vindem.tech';
 $subject = 'New inquiry from vindem.tech';
