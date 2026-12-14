@@ -1,0 +1,85 @@
+name: PHP contact guard
+on:
+  pull_request:
+    paths:
+      - docs/contact.php
+      - .github/workflows/contact-guard.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify syntax and contact limits with local no-op mail
+        shell: bash
+        run: |
+          set -euo pipefail
+          php -l docs/contact.php
+          export VINDEM_CONTACT_RELAY_SECRET="$(node -e "process.stdout.write('a'.repeat(64))")"
+          export TMPDIR="$(mktemp -d)"
+          mkdir -p "$TMPDIR/site/public_html"
+          cp docs/contact.php "$TMPDIR/site/public_html/"
+          export RELAY_KEY_FILE="$TMPDIR/site/.vindem-contact-relay-key"
+          (umask 077; printf '%s\n' "$VINDEM_CONTACT_RELAY_SECRET" >"$RELAY_KEY_FILE")
+          env -u VINDEM_CONTACT_RELAY_SECRET php -d sendmail_path=/bin/true -S 127.0.0.1:18936 -t "$TMPDIR/site/public_html" >"$TMPDIR/php.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true; rm -rf "$TMPDIR"' EXIT
+          for attempt in {1..30}; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18936/contact.php || true)
+            if [ "$code" = 405 ]; then break; fi
+            sleep 0.2
+          done
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {createHmac,randomBytes} from 'node:crypto';
+          import {chmodSync,readdirSync,statSync,writeFileSync} from 'node:fs';
+          import {join} from 'node:path';
+          const url = 'http://127.0.0.1:18936/contact.php';
+          const send = async (body, origin = 'https://vindem.tech') => fetch(url, {
+            method: 'POST',
+            headers: { Origin: origin, 'Content-Type': 'application/json' },
+            body: JSON.stringify(body)
+          });
+          const valid = {name:'Fixture', email:'person@example.test', interest:'Software', message:'Test only'};
+          assert.equal((await fetch(url)).status, 405);
+          const preflight = await fetch(url, {method:'OPTIONS',headers:{Origin:'https://693filler.com'}});
+          assert.equal(preflight.status, 204);
+          assert.equal(preflight.headers.get('X-Vindem-Contact-Protocol'), 'relay-v1');
+          assert.equal(preflight.headers.get('Cache-Control'), 'no-store');
+          assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), 'https://693filler.com');
+          assert.equal((await send(valid, 'https://example.test')).status, 403);
+          assert.equal((await send({...valid,message:'a'.repeat(17000)})).status, 413);
+          assert.equal((await send({...valid,name:[]})).status, 400);
+          assert.equal((await send({...valid,message:'a'.repeat(8010)})).status, 400);
+          assert.equal((await send({...valid,botcheck:'test'})).status, 200);
+          for (let i = 0; i < 8; i++) {
+            const accepted = await send(valid, 'https://693filler.com');
+            assert.equal(accepted.status, 200);
+            assert.equal((await accepted.json()).success, true);
+          }
+          const limited = await send(valid);
+          assert.equal(limited.status, 429);
+          assert.equal(limited.headers.get('Retry-After'), '3600');
+          const signed = () => {
+            const body = JSON.stringify(valid);
+            const prefix = `${Math.floor(Date.now()/1000)}.${randomBytes(16).toString('hex')}`;
+            const sig = createHmac('sha256', process.env.VINDEM_CONTACT_RELAY_SECRET).update(`${prefix}.${body}`).digest('hex');
+            return {method:'POST', headers:{'Content-Type':'application/json', Origin:'https://693filler.com', 'X-Vindem-Relay':`${prefix}.${sig}`}, body};
+          };
+          chmodSync(process.env.RELAY_KEY_FILE, 0o644);
+          assert.equal((await fetch(url, signed())).status, 503);
+          chmodSync(process.env.RELAY_KEY_FILE, 0o600);
+          const once = signed();
+          assert.equal((await fetch(url, once)).status, 200);
+          assert.equal((await fetch(url, once)).status, 409);
+          for (let i = 1; i < 30; i++) assert.equal((await fetch(url, signed())).status, 200);
+          assert.equal((await fetch(url, signed())).status, 429);
+          const store = join(process.env.TMPDIR, readdirSync(process.env.TMPDIR).find(name => name.startsWith('vindem-contact-')));
+          assert.equal(statSync(store).mode & 0o777, 0o700);
+          const budget = join(store, 'budget.json');
+          assert.equal(statSync(budget).mode & 0o777, 0o600);
+          writeFileSync(budget, 'incomplete fixture');
+          assert.equal((await send(valid)).status, 503);
+          JS
