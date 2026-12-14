@@ -17,6 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           php -l docs/contact.php
+          export VINDEM_CONTACT_RELAY_SECRET="$(node -e "process.stdout.write('a'.repeat(64))")"
           export TMPDIR="$(mktemp -d)"
           php -d sendmail_path=/bin/true -S 127.0.0.1:18936 -t docs >"$TMPDIR/php.log" 2>&1 &
           pid=$!
@@ -28,6 +29,7 @@ jobs:
           done
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
+          import {createHmac,randomBytes} from 'node:crypto';
           const url = 'http://127.0.0.1:18936/contact.php';
           const send = async (body, origin = 'https://vindem.tech') => fetch(url, {
             method: 'POST',
@@ -52,4 +54,15 @@ jobs:
           const limited = await send(valid);
           assert.equal(limited.status, 429);
           assert.equal(limited.headers.get('Retry-After'), '3600');
+          const signed = () => {
+            const body = JSON.stringify(valid);
+            const prefix = `${Math.floor(Date.now()/1000)}.${randomBytes(16).toString('hex')}`;
+            const sig = createHmac('sha256', process.env.VINDEM_CONTACT_RELAY_SECRET).update(`${prefix}.${body}`).digest('hex');
+            return {method:'POST', headers:{'Content-Type':'application/json', Origin:'https://693filler.com', 'X-Vindem-Relay':`${prefix}.${sig}`}, body};
+          };
+          const once = signed();
+          assert.equal((await fetch(url, once)).status, 200);
+          assert.equal((await fetch(url, once)).status, 409);
+          for (let i = 1; i < 30; i++) assert.equal((await fetch(url, signed())).status, 200);
+          assert.equal((await fetch(url, signed())).status, 429);
           JS
