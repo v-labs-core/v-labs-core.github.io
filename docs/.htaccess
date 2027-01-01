@@ -1,0 +1,14 @@
+# Canonicalize only the public, read-only site URLs; keep contact and other
+# operational requests (including cross-origin OPTIONS and POST) untouched.
+RewriteEngine On
+
+# THE_REQUEST excludes the server's internal DirectoryIndex rewrite from /.
+RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+RewriteCond %{HTTP_HOST} ^(www\.)?vindem\.tech$ [NC]
+RewriteCond %{THE_REQUEST} \s/index\.html[?\s]
+RewriteRule ^index\.html$ https://vindem.tech/ [R=301,L]
+
+# Restrict the host redirect to known public documents and static assets.
+RewriteCond %{REQUEST_METHOD} ^(GET|HEAD)$
+RewriteCond %{HTTP_HOST} ^www\.vindem\.tech$ [NC]
+RewriteRule ^((privacy\.html|robots\.txt|sitemap\.xml|styles\.css|config\.js|assets/(favicon\.svg|logo\.png|og-card\.(svg|png)))?)$ https://vindem.tech/$1 [R=301,L]
